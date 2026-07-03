@@ -1,803 +1,849 @@
-import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
-  Message,
-  ToolLampState,
-  ImageAttachment,
-  ImageSsePayload,
-  ConversationSummary,
-} from './types';
-import {
-  deleteConversation,
-  fetchConversationHistory,
-  listConversations,
-  sendMessageStream,
-  stopAgent,
-} from './api';
-import type { RawSseEvent } from './api';
-import { I18nProvider, LangToggle, useT, MessageKeys } from './i18n';
-import {
-  base64ToBlob,
-  saveImage,
-  loadConversationImages,
-  deleteConversationImages,
-  createObjectUrl,
-  revokeAllObjectUrls,
-  makeStorageKey,
-} from './lib/imageStore';
-import { saveSnapshot, loadSnapshot, deleteSnapshot } from './lib/chatUiStore';
-import ToolIndicators from './components/ToolIndicators';
-import ChatWindow from './components/ChatWindow';
-import ChatInput from './components/ChatInput';
-import CodeViewer from './components/CodeViewer';
-import DebugPanel from './components/DebugPanel';
-import ConversationSidebar from './components/ConversationSidebar';
-import GitHubLink from './components/GitHubLink';
-import DeployLink from './components/DeployLink';
-import styles from './App.module.css';
+  Article,
+  Book,
+  MediaItem,
+  SearchJobStarted,
+  SearchResponse,
+  SearchStreamEvent,
+} from './searchTypes'
 
-const LAMP_IDS = ['commands', 'files', 'code_interpreter', 'browser'] as const;
-type LampId = typeof LAMP_IDS[number];
-const LAMP_ICONS: Record<string, string> = { commands: '⌨️', files: '📁', code_interpreter: '🐍', browser: '🌐' };
+type Status =
+  | { state: 'idle' }
+  | { state: 'loading'; message: string }
+  | { state: 'error'; message: string }
+  | { state: 'done'; results: SearchResponse }
 
-/**
- * Map an EdgeOne platform tool name to a lamp group.
- *
- * The runtime exposes fine-grained tools (e.g. `browser_fetch`,
- * `browser_screenshot`, `files_read`, `commands_run`,
- * `code_interpreter_python`). The header only has 4 lamps, so we collapse
- * each family by prefix / keyword. Returns null for tools that don't belong
- * to any lamp group (e.g. `web_search`, `load_skill`).
- */
-function toolToLampId(toolName: string): LampId | null {
-  const name = toolName.toLowerCase();
-  if (name.startsWith('browser') || name.includes('browse')) return 'browser';
-  if (name.startsWith('code_interpreter') || name.startsWith('code-interpreter') || name.startsWith('interpreter')) return 'code_interpreter';
-  if (name.startsWith('files') || name.startsWith('file_') || name.startsWith('fs_')) return 'files';
-  if (name.startsWith('commands') || name.startsWith('command_') || name.startsWith('cmd_') || name.startsWith('shell') || name === 'exec') return 'commands';
-  if ((LAMP_IDS as readonly string[]).includes(name)) return name as LampId;
-  return null;
-}
-const LAMP_I18N_KEYS: Record<string, string> = { commands: 'tool.commands', files: 'tool.files', code_interpreter: 'tool.codeRunner', browser: 'tool.browser' };
+/* ---------- Reading list ---------- */
 
-const CONVERSATION_ID_STORAGE_KEY = 'eo_conversation_id';
-const EO_USER_ID_STORAGE_KEY = 'eo-uuid';
-const CONVERSATIONS_PAGE_SIZE = 20;
+const STORAGE_KEY = 'reading-agent.list.v1'
 
-/** Returns existing conversation ID from localStorage, or null if first visit */
-function getExistingConversationId(): string | null {
-  return localStorage.getItem(CONVERSATION_ID_STORAGE_KEY);
+type SavedBook = Book & { id: string; topic: string; savedAt: number }
+type SavedArticle = Article & { id: string; topic: string; savedAt: number }
+type SavedMedia = MediaItem & { id: string; topic: string; savedAt: number }
+
+interface ReadingList {
+  books: SavedBook[]
+  articles: SavedArticle[]
+  podcasts: SavedMedia[]
+  videos: SavedMedia[]
 }
 
-/** Returns existing or creates a new conversation ID */
-function getOrCreateConversationId(): string {
-  const cached = getExistingConversationId();
-  if (cached) return cached;
+const bookId = (b: Book) => `book:${b.title}::${b.author}`
+const articleId = (a: Article) => `article:${a.url}`
+const podcastId = (m: MediaItem) => `podcast:${m.url}`
+const videoId = (m: MediaItem) => `video:${m.url}`
 
-  const conversationId = crypto.randomUUID();
-  localStorage.setItem(CONVERSATION_ID_STORAGE_KEY, conversationId);
-  return conversationId;
-}
-
-/**
- * Stable user-level identifier persisted in localStorage.
- * All conversations created in this browser are scoped to this UUID,
- * which is sent to the backend as `userId` for filtering and indexing.
- */
-function getOrCreateEoUuid(): string {
-  const cached = localStorage.getItem(EO_USER_ID_STORAGE_KEY);
-  if (cached) return cached;
-
-  const eoUuid = crypto.randomUUID();
-  localStorage.setItem(EO_USER_ID_STORAGE_KEY, eoUuid);
-  return eoUuid;
-}
-
-function isWebSearchToolEvent(event: RawSseEvent): boolean {
-  if (event.eventType !== 'tool_called' || !event.data || typeof event.data !== 'object') {
-    return false;
+function loadList(): ReadingList {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return { books: [], articles: [], podcasts: [], videos: [] }
+    const parsed = JSON.parse(raw)
+    return {
+      books: Array.isArray(parsed.books) ? parsed.books : [],
+      articles: Array.isArray(parsed.articles) ? parsed.articles : [],
+      podcasts: Array.isArray(parsed.podcasts) ? parsed.podcasts : [],
+      videos: Array.isArray(parsed.videos) ? parsed.videos : [],
+    }
+  } catch {
+    return { books: [], articles: [], podcasts: [], videos: [] }
   }
-  const tool = (event.data as { tool?: unknown }).tool;
-  return tool === 'web_search' || tool === 'browser';
 }
 
-// Module-level dedup flag — outside React lifecycle, unaffected by StrictMode
-let _historyFetchInFlight = false;
+function useReadingList() {
+  const [list, setList] = useState<ReadingList>(loadList)
 
-export default function App() {
-  return (
-    <I18nProvider>
-      <LangToggle />
-      <AppInner />
-    </I18nProvider>
-  );
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(list))
+    } catch {
+      // storage full or unavailable — ignore, list just won't persist
+    }
+  }, [list])
+
+  const savedIds = useMemo(() => {
+    const s = new Set<string>()
+    list.books.forEach((b) => s.add(b.id))
+    list.articles.forEach((a) => s.add(a.id))
+    list.podcasts.forEach((m) => s.add(m.id))
+    list.videos.forEach((m) => s.add(m.id))
+    return s
+  }, [list])
+
+  function toggleBook(book: Book, topic: string) {
+    const id = bookId(book)
+    setList((prev) =>
+      prev.books.some((b) => b.id === id)
+        ? { ...prev, books: prev.books.filter((b) => b.id !== id) }
+        : { ...prev, books: [{ ...book, id, topic, savedAt: Date.now() }, ...prev.books] },
+    )
+  }
+
+  function toggleArticle(article: Article, topic: string) {
+    const id = articleId(article)
+    setList((prev) =>
+      prev.articles.some((a) => a.id === id)
+        ? { ...prev, articles: prev.articles.filter((a) => a.id !== id) }
+        : { ...prev, articles: [{ ...article, id, topic, savedAt: Date.now() }, ...prev.articles] },
+    )
+  }
+
+  function toggleMedia(kind: 'podcast' | 'video', item: MediaItem, topic: string) {
+    const id = kind === 'podcast' ? podcastId(item) : videoId(item)
+    setList((prev) => {
+      if (kind === 'podcast') {
+        return prev.podcasts.some((m) => m.id === id)
+          ? { ...prev, podcasts: prev.podcasts.filter((m) => m.id !== id) }
+          : { ...prev, podcasts: [{ ...item, id, topic, savedAt: Date.now() }, ...prev.podcasts] }
+      }
+      return prev.videos.some((m) => m.id === id)
+        ? { ...prev, videos: prev.videos.filter((m) => m.id !== id) }
+        : { ...prev, videos: [{ ...item, id, topic, savedAt: Date.now() }, ...prev.videos] }
+    })
+  }
+
+  const count = list.books.length + list.articles.length + list.podcasts.length + list.videos.length
+
+  return { list, savedIds, toggleBook, toggleArticle, toggleMedia, count }
 }
 
-function AppInner() {
-  const { t } = useT();
-
-  const buildLamps = useCallback((): ToolLampState[] => LAMP_IDS.map(id => ({
-    id,
-    label: t(LAMP_I18N_KEYS[id] as MessageKeys),
-    icon: LAMP_ICONS[id],
-    active: false,
-    animKey: 0,
-  })), [t]);
-
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [lamps, setLamps]       = useState<ToolLampState[]>(buildLamps);
-  const [loading, setLoading]   = useState(false);
-  const [historyLoading, setHistoryLoading] = useState(true);
-  // Name of the skill currently being loaded by the SDK. null when no skill
-  // is in flight. Set by the `skill_loaded` SSE event (singular — fires
-  // when the SDK ACTUALLY loads a skill for this turn), auto-cleared
-  // after a short interval so the pill animates out.
-  const [skillInUse, setSkillInUse] = useState<string | null>(null);
-  const [rightPanelMode, setRightPanelMode] = useState<'code' | 'debug'>('code');
-
-  // Conversation list state (left sidebar)
-  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
-  const [conversationsLoading, setConversationsLoading] = useState(true);
-  const [conversationsLoadingMore, setConversationsLoadingMore] = useState(false);
-  const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
-  const [activeConversationId, setActiveConversationId] = useState<string>(() =>
-    getOrCreateConversationId(),
-  );
-
-  // Stable user identifier — derived once, never changes for the lifetime of this browser
-  const eoUuidRef = useRef<string>(getOrCreateEoUuid());
-
-  // Update lamp labels when language changes
-  useEffect(() => {
-    setLamps(prev => prev.map(l => ({
-      ...l,
-      label: t(LAMP_I18N_KEYS[l.id] as MessageKeys),
-    })));
-  }, [t]);
-
-  const [debugEvents, setDebugEvents] = useState<RawSseEvent[]>([]);
-
-  const botMsgIdRef = useRef<string>('');
-  const abortCtrlRef = useRef<AbortController | null>(null);
-  const conversationIdRef = useRef<string>(activeConversationId);
-
-  // Keep ref in sync with state — sendMessageStream and other callbacks read from ref
-  useEffect(() => {
-    conversationIdRef.current = activeConversationId;
-  }, [activeConversationId]);
-
-  // Guard: don't overwrite snapshot during initial restore phase.
-  // Only start persisting once user has interacted (sent a message).
-  const initDoneRef = useRef(false);
-
-  // Persist UI snapshot whenever messages change (debounced)
-  const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
-    if (messages.length === 0) return;
-    if (!initDoneRef.current) return; // Skip snapshot save during restore phase
-
-    if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
-    snapshotTimerRef.current = setTimeout(() => {
-      saveSnapshot(conversationIdRef.current, messages);
-    }, 500);
-
-    return () => {
-      if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
-    };
-  }, [messages]);
-
-  /**
-   * Load a conversation's messages, snapshot and image cache and put them on screen.
-   * Used both for the initial restore and for switching to another conversation.
-   */
-  const loadConversation = useCallback(async (convId: string) => {
-    setHistoryLoading(true);
-    setMessages([]);
-    setDebugEvents([]);
-    initDoneRef.current = false;
-
-    revokeAllObjectUrls();
-
-    try {
-      const [history, snapshot, storedImages] = await Promise.all([
-        fetchConversationHistory(convId, eoUuidRef.current),
-        loadSnapshot(convId),
-        loadConversationImages(convId),
-      ]);
-
-      const imageUrlMap = new Map<string, { url: string; mimeType: string; size: number; storageKey: string }>();
-      for (const record of storedImages) {
-        const url = createObjectUrl(record.storageKey, record.blob);
-        imageUrlMap.set(record.imageId, {
-          url,
-          mimeType: record.mimeType,
-          size: record.size,
-          storageKey: record.storageKey,
-        });
-      }
-
-      function rebuildImages(images: Message['images']): Message['images'] {
-        if (!images || images.length === 0) return images;
-        return images.map(img => {
-          if (typeof img === 'string') return img;
-          const urlInfo = imageUrlMap.get(img.id);
-          return urlInfo ? { ...img, url: urlInfo.url, persistent: true } : img;
-        });
-      }
-
-      let merged: Message[];
-      if (snapshot.length > 0) {
-        merged = snapshot.map(msg => ({
-          ...msg,
-          images: rebuildImages(msg.images),
-        }));
-      } else if (history.length > 0) {
-        merged = history;
-      } else {
-        merged = [];
-      }
-
-      setMessages(merged);
-    } finally {
-      setHistoryLoading(false);
-    }
-  }, []);
-
-  /** Refresh the sidebar conversation list — usually after sending or switching. */
-  const refreshConversations = useCallback(async (mode: 'replace' | 'append' = 'replace', cursor?: string) => {
-    if (mode === 'append') {
-      setConversationsLoadingMore(true);
-    } else {
-      setConversationsLoading(true);
-    }
-    try {
-      const res = await listConversations({
-        userId: eoUuidRef.current,
-        limit: CONVERSATIONS_PAGE_SIZE,
-        order: 'desc',
-        after: cursor,
-      });
-
-      setNextCursor(res.nextCursor);
-
-      if (mode === 'append') {
-        setConversations(prev => {
-          const seen = new Set(prev.map(c => c.id));
-          const merged = [...prev];
-          for (const c of res.conversations) {
-            if (!seen.has(c.id)) merged.push(c);
-          }
-          return merged;
-        });
-      } else {
-        setConversations(res.conversations);
-      }
-    } finally {
-      if (mode === 'append') {
-        setConversationsLoadingMore(false);
-      } else {
-        setConversationsLoading(false);
-      }
-    }
-  }, []);
-
-  // Initial load: history (only if previously visited) + conversations list
-  useEffect(() => {
-    void refreshConversations('replace');
-
-    if (!getExistingConversationId() || _historyFetchInFlight) {
-      // First visit OR a sibling fetch is in flight — skip history fetch
-      if (!getExistingConversationId()) setHistoryLoading(false);
-      return;
-    }
-
-    _historyFetchInFlight = true;
-    loadConversation(conversationIdRef.current).finally(() => {
-      _historyFetchInFlight = false;
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  /** Update the current bot message's content via an updater function. */
-  const updateBotMessage = useCallback((updater: (content: string) => string) => {
-    setMessages(prev =>
-      prev.map(m =>
-        m.id === botMsgIdRef.current
-          ? { ...m, content: updater(m.content) }
-          : m
-      )
-    );
-  }, []);
-
-  const setBotActivity = useCallback((activity: Message['activity']) => {
-    setMessages(prev =>
-      prev.map(m =>
-        m.id === botMsgIdRef.current
-          ? { ...m, activity }
-          : m
-      )
-    );
-  }, []);
-
-  const finishBotActivity = useCallback(() => {
-    setMessages(prev => {
-      let changed = false;
-      const next = prev.map(m => {
-        if (m.id === botMsgIdRef.current && m.activity?.status === 'active') {
-          changed = true;
-          return { ...m, activity: { ...m.activity, status: 'done' as const } };
-        }
-        return m;
-      });
-      return changed ? next : prev;
-    });
-  }, []);
-
-  /** Clear the assistant message's `streaming` flag (hides the blinking caret). */
-  const clearBotStreaming = useCallback(() => {
-    setMessages(prev => {
-      let changed = false;
-      const next = prev.map(m => {
-        if (m.id === botMsgIdRef.current && m.streaming) {
-          changed = true;
-          const { streaming, ...rest } = m;
-          return rest;
-        }
-        return m;
-      });
-      return changed ? next : prev;
-    });
-  }, []);
-
-  /** Handle an incoming image SSE event: persist to IndexedDB and append ref to message. */
-  const handleImageEvent = useCallback(async (payload: ImageSsePayload) => {
-    const { imageId, base64, mimeType = 'image/png', size } = payload;
-    const convId = conversationIdRef.current;
-    const msgId = botMsgIdRef.current;
-    const storageKey = makeStorageKey(convId, imageId);
-
-    const blob = base64ToBlob(base64, mimeType);
-    const actualSize = size || blob.size;
-    let persistent = false;
-
-    try {
-      await saveImage({
-        conversationId: convId,
-        messageId: msgId,
-        imageId,
-        blob,
-        mimeType,
-      });
-      persistent = true;
-    } catch (e) {
-      console.warn('[image] IndexedDB save failed, using temporary URL:', e);
-    }
-
-    const url = persistent
-      ? createObjectUrl(storageKey, blob)
-      : URL.createObjectURL(blob);
-
-    const attachment: ImageAttachment = {
-      id: imageId,
-      storageKey,
-      url,
-      mimeType,
-      size: actualSize,
-      createdAt: Date.now(),
-      persistent,
-    };
-
-    setMessages(prev =>
-      prev.map(m =>
-        m.id === msgId
-          ? { ...m, images: [...(m.images || []), attachment] }
-          : m
-      )
-    );
-  }, []);
-
-  const finishStream = useCallback(() => {
-    setLoading(false);
-    abortCtrlRef.current = null;
-  }, []);
-
-  const handleSend = useCallback(async (text: string) => {
-    initDoneRef.current = true;
-    setRightPanelMode('debug');
-
-    const userMsg: Message = {
-      id: crypto.randomUUID(),
-      role: 'user',
-      content: text,
-      timestamp: Date.now(),
-    };
-
-    const botMsgId = crypto.randomUUID();
-    botMsgIdRef.current = botMsgId;
-    const botMsg: Message = {
-      id: botMsgId,
-      role: 'assistant',
-      content: '',
-      timestamp: Date.now(),
-      streaming: true,
-    };
-
-    setMessages(prev => [...prev, userMsg, botMsg]);
-    setLoading(true);
-
-    /**
-     * Optimistic sidebar update — fires as soon as the backend emits its first
-     * SSE event (matches ChatGPT's "new chat appears the moment streaming
-     * starts" UX). For brand-new conversations we prepend a synthesized summary;
-     * for existing ones we just bump them to the top.
-     *
-     * Server reconciliation still happens in onDone() via refreshConversations,
-     * which can correct the title if the runtime later overrides it.
-     */
-    let sidebarPrimed = false;
-    const cleanedText = text.replace(/\s+/g, ' ').trim();
-    const optimisticTitle =
-      cleanedText.length === 0 ? 'New chat'
-        : cleanedText.length <= 8 ? cleanedText
-          : `${cleanedText.slice(0, 8)}...`;
-
-    const primeSidebar = () => {
-      if (sidebarPrimed) return;
-      sidebarPrimed = true;
-
-      const convId = conversationIdRef.current;
-      const now = Date.now();
-
-      setConversations(prev => {
-        const idx = prev.findIndex(c => c.id === convId);
-        if (idx === -1) {
-          // Brand-new conversation — prepend.
-          const summary: ConversationSummary = {
-            id: convId,
-            title: optimisticTitle,
-            lastMessageAt: now,
-            userId: eoUuidRef.current,
-          };
-          return [summary, ...prev];
-        }
-        // Existing conversation — bump to top and refresh timestamp.
-        const next = [...prev];
-        const [moved] = next.splice(idx, 1);
-        next.unshift({ ...moved, lastMessageAt: now });
-        return next;
-      });
-    };
-
-    const ctrl = sendMessageStream(text, {
-      onTextDelta(delta) {
-        finishBotActivity();
-        updateBotMessage(content => content + delta);
-      },
-
-      onToolCalled(toolName) {
-        if (toolName === 'web_search' || toolName === 'browser') {
-          setBotActivity({ type: 'web_search', label: 'Web searching...', status: 'active' });
-        }
-
-        const lampId = toolToLampId(toolName);
-        if (!lampId) return;
-
-        setLamps(prev =>
-          prev.map(l =>
-            l.id === lampId
-              ? { ...l, active: true, animKey: l.animKey + 1 }
-              : l
-          )
-        );
-        setTimeout(() => {
-          setLamps(prev =>
-            prev.map(l => (l.id === lampId ? { ...l, active: false } : l))
-          );
-        }, 1000);
-      },
-
-      onImage(payload) {
-        finishBotActivity();
-        handleImageEvent(payload);
-      },
-
-      onRawEvent(event) {
-        // Every backend SSE frame flows through here, so this is the cheapest
-        // hook for "first byte from backend" — covers text_delta, tool_called,
-        // skills_available, debug_msg, image, etc.
-        primeSidebar();
-
-        if (!isWebSearchToolEvent(event)) {
-          finishBotActivity();
-        }
-
-        // Detect WSA_API_KEY-missing tool errors. The Claude SDK surfaces
-        // tool errors as a `debug_msg` whose `preview` is a serialized
-        // tool-result blob — but the shape differs by SDK language:
-        //   TypeScript SDK → JSON-style:  "type":"tool_result", "is_error":true
-        //   Python SDK     → repr-style:  ToolResultBlock(..., is_error=None)
-        // (Yes, the Python SDK leaves is_error=None even on actual tool
-        // failures; the failure is signalled only by the error message
-        // text itself.) So we cannot rely on is_error and instead match:
-        //   1. the literal env var name "WSA_API_KEY" (stable across
-        //      locales — it's an env-var, not a translatable string), AND
-        //   2. a tool-result context marker that survives both shapes.
-        // The context guard prevents a user prompt that literally contains
-        // "WSA_API_KEY" from flipping the chip to error.
-        // Not persisted: a refresh clears the chip; a successful retry
-        // calls setBotActivity({ status: 'active' }) and clears errorCode.
-        if (event.eventType === 'debug_msg') {
-          const preview = (event.data as { preview?: string } | null)?.preview;
-          if (
-            typeof preview === 'string' &&
-            preview.includes('WSA_API_KEY') &&
-            (
-              preview.includes('tool_result') ||
-              preview.includes('tool_use_result') ||
-              preview.includes('ToolResultBlock')
-            )
-          ) {
-            setBotActivity({
-              type: 'web_search',
-              label: 'Web search unavailable',
-              status: 'error',
-              errorCode: 'wsa_missing',
-            });
-          }
-        }
-
-        // Coalesce consecutive text_delta events into a single growing entry,
-        // so a multi-paragraph response doesn't flood the debug panel with
-        // hundreds of one-token rows.
-        if (event.eventType === 'text_delta') {
-          const delta = (event.data as { delta?: string } | null)?.delta ?? '';
-          setRightPanelMode('debug');
-          setDebugEvents(prev => {
-            const last = prev[prev.length - 1];
-            if (last && last.eventType === 'text_delta') {
-              const prevDelta = (last.data as { delta?: string } | null)?.delta ?? '';
-              const merged: RawSseEvent = {
-                ...last,
-                data: { delta: prevDelta + delta },
-                raw: last.raw + delta,
-                timestamp: event.timestamp,
-              };
-              return [...prev.slice(0, -1), merged];
-            }
-            return [...prev, event];
-          });
-          return;
-        }
-        setRightPanelMode('debug');
-        setDebugEvents(prev => [...prev, event]);
-        // Only react to `skill_loaded` (singular). The plural
-        // `skills_available` / `skills_loaded` events fire on every
-        // request as catalog/config announcements regardless of whether
-        // the model actually uses a skill — they would flash the pill on
-        // every chat. The event payload's `name` is the skill's identifier;
-        // we surface it directly so the user sees WHICH skill is loading.
-        if (event.eventType === 'skill_loaded') {
-          const name =
-            (event.data as { name?: unknown } | null)?.name;
-          if (typeof name === 'string' && name.length > 0) {
-            setSkillInUse(name);
-            setTimeout(() => setSkillInUse(null), 2000);
-          }
-        }
-      },
-
-      onDone() {
-        finishBotActivity();
-        clearBotStreaming();
-        finishStream();
-        // Reconcile with backend so the title (and any other fields the runtime
-        // synthesized) reflect the server's authoritative state.
-        void refreshConversations('replace');
-      },
-
-      onError() {
-        finishBotActivity();
-        clearBotStreaming();
-        updateBotMessage(content => content || t("status.error"));
-        finishStream();
-      },
-    }, conversationIdRef.current, { userMsgId: userMsg.id, botMsgId }, eoUuidRef.current);
-
-    abortCtrlRef.current = ctrl;
-  }, [updateBotMessage, setBotActivity, finishBotActivity, clearBotStreaming, handleImageEvent, finishStream, refreshConversations, t]);
-
-  const handleClearHistory = useCallback(() => {
-    const oldConvId = conversationIdRef.current;
-
-    // The trash button in ChatInput is the same affordance as the trash
-    // icon on a sidebar item: it should DELETE the conversation entirely,
-    // not just clear its messages. Using `clearConversationHistory` here
-    // would leave the old conversation in the sidebar with an empty body
-    // and a fallback "New chat" title — confusing for users who clicked
-    // trash expecting "make this thread go away".
-    //
-    // Optimistically drop from the sidebar so the user sees the row
-    // disappear immediately; the network call is fire-and-forget.
-    setConversations(prev => prev.filter(c => c.id !== oldConvId));
-
-    deleteConversation(oldConvId, eoUuidRef.current).then(ok => {
-      if (!ok) {
-        console.warn('[delete-conversation] backend request failed');
-      }
-    }).finally(() => {
-      // Reconcile with backend in case state diverged.
-      void refreshConversations('replace');
-    });
-
-    // Cleanup IndexedDB images and UI snapshot for old conversation
-    revokeAllObjectUrls();
-    deleteConversationImages(oldConvId).catch(() => {});
-    deleteSnapshot(oldConvId).catch(() => {});
-
-    const newId = crypto.randomUUID();
-    localStorage.setItem(CONVERSATION_ID_STORAGE_KEY, newId);
-    conversationIdRef.current = newId;
-    setActiveConversationId(newId);
-    setMessages([]);
-    setDebugEvents([]);
-    setRightPanelMode('code');
-    initDoneRef.current = false;
-  }, [refreshConversations]);
-
-  const handleStop = useCallback(() => {
-    if (abortCtrlRef.current) {
-      abortCtrlRef.current.abort();
-      abortCtrlRef.current = null;
-    }
-
-    finishBotActivity();
-    // Clear the in-bubble blinking caret. onDone/onError normally do this,
-    // but fetch.abort() throws AbortError that sendMessageStream silently
-    // swallows — neither callback fires, so we have to do it here too.
-    clearBotStreaming();
-    updateBotMessage(content => content ? content + '\n\n' + t("status.stopped") : t("status.stopped"));
-    setLoading(false);
-
-    stopAgent(conversationIdRef.current).then(ok => {
-      if (!ok) {
-        updateBotMessage(content => content + '\n\n' + t("status.backendError"));
-      }
-    });
-  }, [finishBotActivity, clearBotStreaming, updateBotMessage, t]);
-
-  /** User clicked a conversation in the sidebar. */
-  const handleSelectConversation = useCallback((id: string) => {
-    if (loading) return; // disabled while streaming
-    if (id === conversationIdRef.current) return;
-
-    localStorage.setItem(CONVERSATION_ID_STORAGE_KEY, id);
-    conversationIdRef.current = id;
-    setActiveConversationId(id);
-    setRightPanelMode('code');
-    void loadConversation(id);
-  }, [loading, loadConversation]);
-
-  /** User clicked "New chat" in the sidebar. */
-  const handleCreateConversation = useCallback(() => {
-    if (loading) return;
-
-    revokeAllObjectUrls();
-
-    const newId = crypto.randomUUID();
-    localStorage.setItem(CONVERSATION_ID_STORAGE_KEY, newId);
-    conversationIdRef.current = newId;
-    setActiveConversationId(newId);
-    setMessages([]);
-    setDebugEvents([]);
-    setRightPanelMode('code');
-    initDoneRef.current = false;
-    setHistoryLoading(false);
-  }, [loading]);
-
-  const handleLoadMoreConversations = useCallback(() => {
-    if (!nextCursor || conversationsLoadingMore) return;
-    void refreshConversations('append', nextCursor);
-  }, [nextCursor, conversationsLoadingMore, refreshConversations]);
-
-  /**
-   * User clicked the trash icon on a sidebar item.
-   *
-   * Optimistic delete: immediately remove the item from local UI state and
-   * fire-and-forget the backend request. We don't await or block the user —
-   * if the network call fails, we log it but don't roll back, since reloading
-   * the page will reconcile via /conversations anyway.
-   */
-  const handleDeleteConversation = useCallback((id: string) => {
-    if (loading) return;        // never delete mid-stream
-    if (!id) return;
-
-    const confirmed = window.confirm(t('sidebar.deleteConfirm'));
-    if (!confirmed) return;
-
-    const isActive = id === conversationIdRef.current;
-
-    // 1. Optimistically drop from sidebar.
-    setConversations(prev => prev.filter(c => c.id !== id));
-
-    // 2. If it was the active conversation, swap to a fresh empty one
-    //    so the chat panel doesn't keep rendering stale messages.
-    if (isActive) {
-      revokeAllObjectUrls();
-      const newId = crypto.randomUUID();
-      localStorage.setItem(CONVERSATION_ID_STORAGE_KEY, newId);
-      conversationIdRef.current = newId;
-      setActiveConversationId(newId);
-      setMessages([]);
-      setDebugEvents([]);
-      setRightPanelMode('code');
-      initDoneRef.current = false;
-      setHistoryLoading(false);
-    }
-
-    // 3. Best-effort cleanup of local caches — user doesn't wait on these.
-    void deleteSnapshot(id).catch(() => {});
-    void deleteConversationImages(id).catch(() => {});
-
-    // 4. Fire-and-forget backend delete. If it fails the user can refresh.
-    void deleteConversation(id, eoUuidRef.current).catch(e => {
-      console.warn('[delete-conversation] backend request failed:', e);
-    });
-  }, [loading, t]);
-
-  const sidebarHasMore = useMemo(() => Boolean(nextCursor), [nextCursor]);
+/* ---------- Stars ---------- */
+
+function Stars({ rating, ratingsCount }: { rating: number | null; ratingsCount: number | null }) {
+  if (rating === null) {
+    return <div className="stars stars-empty">No ratings yet</div>
+  }
+  const pct = Math.max(0, Math.min(5, rating)) / 5 * 100
+  return (
+    <div className="stars" aria-label={`Rated ${rating} out of 5`}>
+      <span className="stars-track" aria-hidden="true">
+        <span className="stars-base">★★★★★</span>
+        <span className="stars-fill" style={{ width: `${pct}%` }}>★★★★★</span>
+      </span>
+      <span className="stars-value">{rating.toFixed(1)}</span>
+      {ratingsCount !== null && (
+        <span className="stars-count">({ratingsCount.toLocaleString()} ratings)</span>
+      )}
+    </div>
+  )
+}
+
+/* ---------- Save button ---------- */
+
+function SaveButton({ saved, onClick }: { saved: boolean; onClick: () => void }) {
+  return (
+    <button
+      className={`save-btn${saved ? ' save-btn-active' : ''}`}
+      onClick={onClick}
+      aria-pressed={saved}
+      title={saved ? 'Remove from reading list' : 'Save to reading list'}
+    >
+      {saved ? '★ Saved' : '☆ Save'}
+    </button>
+  )
+}
+
+/* ---------- Book card ---------- */
+
+function BookCard({
+  book,
+  saved,
+  onToggleSave,
+}: {
+  book: Book
+  saved: boolean
+  onToggleSave: () => void
+}) {
+  const [coverFailed, setCoverFailed] = useState(false)
+  const showCover = book.coverUrl !== null && !coverFailed
 
   return (
-    <div className={styles.shell}>
-      <div className={styles.blob1} />
-      <div className={styles.blob2} />
-
-      <div className={styles.stage}>
-        <ConversationSidebar
-          conversations={conversations}
-          activeConversationId={activeConversationId}
-          loading={conversationsLoading}
-          loadingMore={conversationsLoadingMore}
-          hasMore={sidebarHasMore}
-          disabled={loading}
-          onSelect={handleSelectConversation}
-          onCreate={handleCreateConversation}
-          onLoadMore={handleLoadMoreConversations}
-          onDelete={handleDeleteConversation}
-        />
-
-        <div className={styles.chatPanel}>
-          <header className={styles.header}>
-            <div className={styles.headerLeft}>
-              <span className={styles.logo}>⬡</span>
-              <div>
-                <p className={styles.title}>{t("app.title")}</p>
-                <p className={styles.subtitle}>{t("app.subtitle")}</p>
-              </div>
-            </div>
-            <ToolIndicators lamps={lamps} />
-            {skillInUse && <span className={styles.skillsLoading}>using {skillInUse}</span>}
-          </header>
-
-          <div className={styles.chatWindowShell}>
-            <ChatWindow messages={messages} loading={loading} />
-            {historyLoading && messages.length === 0 && (
-              <div className={styles.historyOverlay}>
-                <div className={styles.historySpinner} />
-              </div>
-            )}
+    <article className="card book-card">
+      <div className="book-cover">
+        <SaveButton saved={saved} onClick={onToggleSave} />
+        {showCover ? (
+          <img
+            src={book.coverUrl!}
+            alt={`Cover of ${book.title}`}
+            loading="lazy"
+            onError={() => setCoverFailed(true)}
+          />
+        ) : (
+          <div className="cover-placeholder">
+            <span>{book.title}</span>
           </div>
-          <ChatInput onSend={handleSend} onStop={handleStop} onClear={handleClearHistory} disabled={loading} />
-        </div>
-
-        <div className={styles.codePanel}>
-          {rightPanelMode === 'code' ? (
-            <CodeViewer />
+        )}
+      </div>
+      <div className="card-body">
+        <h3 className="card-title">{book.title}</h3>
+        <p className="book-author">by {book.author}</p>
+        <Stars rating={book.rating} ratingsCount={book.ratingsCount} />
+        <p className="card-text">{book.blurb}</p>
+        <div className="card-actions">
+          <a className="buy-btn" href={book.amazonUrl} target="_blank" rel="noopener noreferrer">
+            Buy on Amazon
+          </a>
+          {book.freePdfUrl ? (
+            <a className="pdf-link" href={book.freePdfUrl} target="_blank" rel="noopener noreferrer">
+              📄 Free PDF available
+            </a>
           ) : (
-            <DebugPanel events={debugEvents} onClear={() => setDebugEvents([])} />
+            <span className="pdf-none">Not available for free online</span>
           )}
         </div>
       </div>
-      <GitHubLink />
-      <DeployLink />
+    </article>
+  )
+}
+
+/* ---------- Article card ---------- */
+
+function faviconFallback(articleUrl: string): string {
+  let hostname = ''
+  try {
+    hostname = new URL(articleUrl).hostname
+  } catch {
+    hostname = 'example.com'
+  }
+  return `https://www.google.com/s2/favicons?domain=${hostname}&sz=128`
+}
+
+function ArticleCard({
+  article,
+  saved,
+  onToggleSave,
+}: {
+  article: Article
+  saved: boolean
+  onToggleSave: () => void
+}) {
+  const [imageFailed, setImageFailed] = useState(false)
+  const useFallback = article.imageUrl === null || imageFailed
+
+  return (
+    <article className="card article-card">
+      <div className={`article-thumb${useFallback ? ' article-thumb-fallback' : ''}`}>
+        <SaveButton saved={saved} onClick={onToggleSave} />
+        {useFallback ? (
+          <img
+            src={faviconFallback(article.url)}
+            alt=""
+            className="favicon-img"
+            loading="lazy"
+          />
+        ) : (
+          <img
+            src={article.imageUrl!}
+            alt=""
+            loading="lazy"
+            onError={() => setImageFailed(true)}
+          />
+        )}
+      </div>
+      <div className="card-body">
+        <div className="article-meta">
+          <span className="article-source">{article.source}</span>
+          <span className={`badge ${article.paywalled ? 'badge-paywalled' : 'badge-free'}`}>
+            {article.paywalled ? '🔒 Paywalled' : '🆓 Free to read'}
+          </span>
+        </div>
+        <h3 className="card-title">{article.title}</h3>
+        <p className="card-text">{article.summary}</p>
+        <a className="read-link" href={article.url} target="_blank" rel="noopener noreferrer">
+          Read article →
+        </a>
+      </div>
+    </article>
+  )
+}
+
+/* ---------- Media card (podcasts & videos) ---------- */
+
+function MediaCard({
+  item,
+  kind,
+  saved,
+  onToggleSave,
+}: {
+  item: MediaItem
+  kind: 'podcast' | 'video'
+  saved: boolean
+  onToggleSave: () => void
+}) {
+  const [imageFailed, setImageFailed] = useState(false)
+  const useFallback = item.imageUrl === null || imageFailed
+  const duration = item.durationMinutes !== null ? `${item.durationMinutes} min` : null
+
+  return (
+    <article className="card media-card">
+      <div className={`media-thumb${useFallback ? ' media-thumb-fallback' : ''}`}>
+        <SaveButton saved={saved} onClick={onToggleSave} />
+        {useFallback ? (
+          <img
+            src={faviconFallback(item.url)}
+            alt=""
+            className="favicon-img"
+            loading="lazy"
+          />
+        ) : (
+          <img
+            src={item.imageUrl!}
+            alt=""
+            loading="lazy"
+            onError={() => setImageFailed(true)}
+          />
+        )}
+      </div>
+      <div className="card-body">
+        <p className="media-meta">
+          {item.creator} · {item.platform}
+          {duration ? ` · ${duration}` : ''}
+        </p>
+        <h3 className="card-title">{item.title}</h3>
+        <p className="card-text">{item.summary}</p>
+        <a className="read-link" href={item.url} target="_blank" rel="noopener noreferrer">
+          {kind === 'podcast' ? 'Listen →' : 'Watch →'}
+        </a>
+      </div>
+    </article>
+  )
+}
+
+/* ---------- Loading ---------- */
+
+function LoadingState({ message }: { message: string }) {
+  return (
+    <div className="loading" role="status">
+      <div className="loading-books" aria-hidden="true">
+        <span className="loading-book" />
+        <span className="loading-book" />
+        <span className="loading-book" />
+      </div>
+      <p className="loading-message" key={message}>
+        {message}
+      </p>
+      <p className="loading-hint">
+        My agent is out browsing the web for you — this usually takes a minute or three.
+      </p>
     </div>
-  );
+  )
+}
+
+/* ---------- Filters & sort ---------- */
+
+type MinRating = 'any' | '3' | '4' | '4.5'
+type BookSort = 'match' | 'rating' | 'title'
+
+function FiltersBar({
+  freeOnly,
+  onFreeOnlyChange,
+  minRating,
+  onMinRatingChange,
+  sortBooks,
+  onSortBooksChange,
+}: {
+  freeOnly: boolean
+  onFreeOnlyChange: (v: boolean) => void
+  minRating: MinRating
+  onMinRatingChange: (v: MinRating) => void
+  sortBooks: BookSort
+  onSortBooksChange: (v: BookSort) => void
+}) {
+  return (
+    <div className="filters-bar">
+      <label className="filter-toggle">
+        <input
+          type="checkbox"
+          checked={freeOnly}
+          onChange={(e) => onFreeOnlyChange(e.target.checked)}
+        />
+        Free only
+      </label>
+      <label className="filter-field">
+        Min rating
+        <select
+          value={minRating}
+          onChange={(e) => onMinRatingChange(e.target.value as MinRating)}
+        >
+          <option value="any">Any</option>
+          <option value="3">3★+</option>
+          <option value="4">4★+</option>
+          <option value="4.5">4.5★+</option>
+        </select>
+      </label>
+      <label className="filter-field">
+        Sort books by
+        <select
+          value={sortBooks}
+          onChange={(e) => onSortBooksChange(e.target.value as BookSort)}
+        >
+          <option value="match">Best match</option>
+          <option value="rating">Highest rated</option>
+          <option value="title">Title A–Z</option>
+        </select>
+      </label>
+    </div>
+  )
+}
+
+/* ---------- Reading list view ---------- */
+
+function ReadingListView({
+  list,
+  savedIds,
+  onToggleBook,
+  onToggleArticle,
+  onToggleMedia,
+  onClose,
+}: {
+  list: ReadingList
+  savedIds: Set<string>
+  onToggleBook: (book: Book, topic: string) => void
+  onToggleArticle: (article: Article, topic: string) => void
+  onToggleMedia: (kind: 'podcast' | 'video', item: MediaItem, topic: string) => void
+  onClose: () => void
+}) {
+  const empty =
+    list.books.length === 0 &&
+    list.articles.length === 0 &&
+    list.podcasts.length === 0 &&
+    list.videos.length === 0
+
+  return (
+    <div className="results reading-list-view">
+      <div className="list-view-head">
+        <p className="results-topic">
+          📑 My Reading List
+          {!empty && (
+            <span className="list-count-note">
+              {' '}
+              — {list.books.length} book{list.books.length === 1 ? '' : 's'}, {list.articles.length} article
+              {list.articles.length === 1 ? '' : 's'}, {list.podcasts.length} podcast
+              {list.podcasts.length === 1 ? '' : 's'}, {list.videos.length} video
+              {list.videos.length === 1 ? '' : 's'}
+            </span>
+          )}
+        </p>
+        <button className="back-btn" onClick={onClose}>
+          ← Back to search
+        </button>
+      </div>
+
+      {empty ? (
+        <div className="empty-list">
+          <p className="empty-list-icon" aria-hidden="true">🔖</p>
+          <p className="empty-list-title">Your reading list is empty.</p>
+          <p className="empty-list-hint">
+            Search a topic, then tap <strong>☆ Save</strong> on any book, article, podcast, or video to shelve it
+            here. Your list stays in this browser.
+          </p>
+        </div>
+      ) : (
+        <>
+          <section className="results-section">
+            <h2 className="section-title">📚 Books</h2>
+            {list.books.length === 0 ? (
+              <p className="empty-note">No saved books yet.</p>
+            ) : (
+              <div className="grid books-grid">
+                {list.books.map((book) => (
+                  <BookCard
+                    key={book.id}
+                    book={book}
+                    saved={savedIds.has(book.id)}
+                    onToggleSave={() => onToggleBook(book, book.topic)}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="results-section">
+            <h2 className="section-title">📰 Articles</h2>
+            {list.articles.length === 0 ? (
+              <p className="empty-note">No saved articles yet.</p>
+            ) : (
+              <div className="grid articles-grid">
+                {list.articles.map((article) => (
+                  <ArticleCard
+                    key={article.id}
+                    article={article}
+                    saved={savedIds.has(article.id)}
+                    onToggleSave={() => onToggleArticle(article, article.topic)}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="results-section">
+            <h2 className="section-title">🎙️ Podcasts</h2>
+            {list.podcasts.length === 0 ? (
+              <p className="empty-note">No saved podcasts yet.</p>
+            ) : (
+              <div className="grid media-grid">
+                {list.podcasts.map((podcast) => (
+                  <MediaCard
+                    key={podcast.id}
+                    item={podcast}
+                    kind="podcast"
+                    saved={savedIds.has(podcast.id)}
+                    onToggleSave={() => onToggleMedia('podcast', podcast, podcast.topic)}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="results-section">
+            <h2 className="section-title">🎬 Videos</h2>
+            {list.videos.length === 0 ? (
+              <p className="empty-note">No saved videos yet.</p>
+            ) : (
+              <div className="grid media-grid">
+                {list.videos.map((video) => (
+                  <MediaCard
+                    key={video.id}
+                    item={video}
+                    kind="video"
+                    saved={savedIds.has(video.id)}
+                    onToggleSave={() => onToggleMedia('video', video, video.topic)}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+        </>
+      )}
+    </div>
+  )
+}
+
+/* ---------- App ---------- */
+
+export default function App() {
+  const [topic, setTopic] = useState('')
+  const [status, setStatus] = useState<Status>({ state: 'idle' })
+  const [showList, setShowList] = useState(false)
+  const requestSeq = useRef(0)
+  const esRef = useRef<EventSource | null>(null)
+  const { list, savedIds, toggleBook, toggleArticle, toggleMedia, count } = useReadingList()
+
+  const [freeOnly, setFreeOnly] = useState(false)
+  const [minRating, setMinRating] = useState<MinRating>('any')
+  const [sortBooks, setSortBooks] = useState<BookSort>('match')
+
+  const loading = status.state === 'loading'
+  const activeTopic = status.state === 'done' ? status.results.topic : ''
+
+  useEffect(() => {
+    return () => {
+      esRef.current?.close()
+    }
+  }, [])
+
+  const filteredBooks = useMemo(() => {
+    if (status.state !== 'done') return []
+    let arr = status.results.books
+    if (freeOnly) arr = arr.filter((b) => b.freePdfUrl !== null)
+    if (minRating !== 'any') {
+      const threshold = Number(minRating)
+      arr = arr.filter((b) => b.rating !== null && b.rating >= threshold)
+    }
+    arr = [...arr]
+    if (sortBooks === 'rating') {
+      arr.sort((a, b) => {
+        if (a.rating === null && b.rating === null) return 0
+        if (a.rating === null) return 1
+        if (b.rating === null) return -1
+        return b.rating - a.rating
+      })
+    } else if (sortBooks === 'title') {
+      arr.sort((a, b) => a.title.localeCompare(b.title))
+    }
+    return arr
+  }, [status, freeOnly, minRating, sortBooks])
+
+  const filteredArticles = useMemo(() => {
+    if (status.state !== 'done') return []
+    let arr = status.results.articles
+    if (freeOnly) arr = arr.filter((a) => a.paywalled === false)
+    return arr
+  }, [status, freeOnly])
+
+  async function runSearch() {
+    const trimmed = topic.trim()
+    if (!trimmed || loading) return
+
+    const seq = ++requestSeq.current
+    esRef.current?.close()
+    esRef.current = null
+    setShowList(false)
+    setStatus({ state: 'loading', message: 'Starting search…' })
+
+    try {
+      const res = await fetch('/api/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic: trimmed }),
+      })
+
+      let data: unknown = null
+      try {
+        data = await res.json()
+      } catch {
+        // non-JSON body; handled below
+      }
+
+      if (!res.ok) {
+        const message =
+          data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
+            ? (data as { error: string }).error
+            : `Search failed (status ${res.status})`
+        throw new Error(message)
+      }
+
+      if (seq !== requestSeq.current) return
+
+      const { jobId } = data as SearchJobStarted
+      const es = new EventSource(`/api/search/${jobId}/events`)
+      esRef.current = es
+      let settled = false
+
+      es.onmessage = (event) => {
+        if (seq !== requestSeq.current) return
+
+        let parsed: SearchStreamEvent
+        try {
+          parsed = JSON.parse(event.data) as SearchStreamEvent
+        } catch {
+          return
+        }
+
+        if (parsed.type === 'progress') {
+          setStatus({ state: 'loading', message: parsed.message })
+        } else if (parsed.type === 'result') {
+          settled = true
+          es.close()
+          if (esRef.current === es) esRef.current = null
+          setStatus({ state: 'done', results: parsed.data })
+        } else if (parsed.type === 'error') {
+          settled = true
+          es.close()
+          if (esRef.current === es) esRef.current = null
+          setStatus({ state: 'error', message: parsed.message })
+        }
+      }
+
+      es.onerror = () => {
+        if (seq !== requestSeq.current || settled) return
+        settled = true
+        es.close()
+        if (esRef.current === es) esRef.current = null
+        setStatus({ state: 'error', message: 'Lost connection to the search stream. Please try again.' })
+      }
+    } catch (err) {
+      if (seq !== requestSeq.current) return
+      setStatus({
+        state: 'error',
+        message: err instanceof Error ? err.message : 'Something went wrong.',
+      })
+    }
+  }
+
+  function onSubmit(e: React.FormEvent) {
+    e.preventDefault()
+    void runSearch()
+  }
+
+  return (
+    <div className="app">
+      <nav className="topbar">
+        <button
+          className="brand-btn"
+          onClick={() => setShowList(false)}
+          aria-label="Reading Agent home"
+        >
+          <span aria-hidden="true">📖</span> Reading Agent
+        </button>
+        <button
+          className={`list-toggle${showList ? ' list-toggle-active' : ''}`}
+          onClick={() => setShowList((v) => !v)}
+        >
+          {showList ? 'Search' : 'My List'}
+          {count > 0 && <span className="list-badge">{count}</span>}
+        </button>
+      </nav>
+
+      {!showList && (
+        <header className={`hero${status.state === 'done' ? ' hero-compact' : ''}`}>
+          <div className="hero-glow" aria-hidden="true" />
+          <h1 className="hero-title">
+            <span className="hero-icon" aria-hidden="true">📖</span> Reading Agent
+          </h1>
+          <p className="hero-tagline">
+            Tell me a topic — I&rsquo;ll find the books, articles, podcasts, and videos worth your time.
+          </p>
+
+          <form className="search-form" onSubmit={onSubmit}>
+            <input
+              className="search-input"
+              type="text"
+              value={topic}
+              onChange={(e) => setTopic(e.target.value)}
+              placeholder="e.g. the fall of the Roman Empire, quantum computing, sourdough…"
+              aria-label="Topic to research"
+              disabled={loading}
+              autoFocus
+            />
+            <button className="search-btn" type="submit" disabled={loading || !topic.trim()}>
+              {loading ? 'Searching…' : 'Find my reading'}
+            </button>
+          </form>
+        </header>
+      )}
+
+      <main className="content">
+        {showList ? (
+          <ReadingListView
+            list={list}
+            savedIds={savedIds}
+            onToggleBook={toggleBook}
+            onToggleArticle={toggleArticle}
+            onToggleMedia={toggleMedia}
+            onClose={() => setShowList(false)}
+          />
+        ) : (
+          <>
+            {status.state === 'loading' && <LoadingState message={status.message} />}
+
+            {status.state === 'error' && (
+              <div className="error-box" role="alert">
+                <p className="error-title">The agent hit a snag.</p>
+                <p className="error-message">{status.message}</p>
+                <p className="error-hint">Give it another try — searches sometimes fail on the first attempt.</p>
+                <button className="retry-btn" onClick={() => void runSearch()}>
+                  Try again
+                </button>
+              </div>
+            )}
+
+            {status.state === 'done' && (
+              <div className="results">
+                <p className="results-topic">
+                  Your reading list for <strong>{status.results.topic}</strong>
+                  {status.results.cached && (
+                    <span className="cache-note">⚡ instant — loaded from cache</span>
+                  )}
+                </p>
+
+                <FiltersBar
+                  freeOnly={freeOnly}
+                  onFreeOnlyChange={setFreeOnly}
+                  minRating={minRating}
+                  onMinRatingChange={setMinRating}
+                  sortBooks={sortBooks}
+                  onSortBooksChange={setSortBooks}
+                />
+
+                <section className="results-section">
+                  <h2 className="section-title">📚 Books</h2>
+                  {status.results.books.length === 0 ? (
+                    <p className="empty-note">No books found for this topic.</p>
+                  ) : filteredBooks.length === 0 ? (
+                    <p className="empty-note">No books match these filters — try loosening them.</p>
+                  ) : (
+                    <div className="grid books-grid">
+                      {filteredBooks.map((book, i) => {
+                        const id = bookId(book)
+                        return (
+                          <BookCard
+                            key={`${book.title}-${i}`}
+                            book={book}
+                            saved={savedIds.has(id)}
+                            onToggleSave={() => toggleBook(book, activeTopic)}
+                          />
+                        )
+                      })}
+                    </div>
+                  )}
+                </section>
+
+                <section className="results-section">
+                  <h2 className="section-title">📰 Articles</h2>
+                  {status.results.articles.length === 0 ? (
+                    <p className="empty-note">No articles found for this topic.</p>
+                  ) : filteredArticles.length === 0 ? (
+                    <p className="empty-note">No articles match these filters — try loosening them.</p>
+                  ) : (
+                    <div className="grid articles-grid">
+                      {filteredArticles.map((article, i) => {
+                        const id = articleId(article)
+                        return (
+                          <ArticleCard
+                            key={`${article.url}-${i}`}
+                            article={article}
+                            saved={savedIds.has(id)}
+                            onToggleSave={() => toggleArticle(article, activeTopic)}
+                          />
+                        )
+                      })}
+                    </div>
+                  )}
+                </section>
+
+                <section className="results-section">
+                  <h2 className="section-title">🎙️ Podcasts</h2>
+                  {status.results.podcasts.length === 0 ? (
+                    <p className="empty-note">No podcasts found for this topic.</p>
+                  ) : (
+                    <div className="grid media-grid">
+                      {status.results.podcasts.map((podcast, i) => {
+                        const id = podcastId(podcast)
+                        return (
+                          <MediaCard
+                            key={`${podcast.url}-${i}`}
+                            item={podcast}
+                            kind="podcast"
+                            saved={savedIds.has(id)}
+                            onToggleSave={() => toggleMedia('podcast', podcast, activeTopic)}
+                          />
+                        )
+                      })}
+                    </div>
+                  )}
+                </section>
+
+                <section className="results-section">
+                  <h2 className="section-title">🎬 Videos</h2>
+                  {status.results.videos.length === 0 ? (
+                    <p className="empty-note">No videos found for this topic.</p>
+                  ) : (
+                    <div className="grid media-grid">
+                      {status.results.videos.map((video, i) => {
+                        const id = videoId(video)
+                        return (
+                          <MediaCard
+                            key={`${video.url}-${i}`}
+                            item={video}
+                            kind="video"
+                            saved={savedIds.has(id)}
+                            onToggleSave={() => toggleMedia('video', video, activeTopic)}
+                          />
+                        )
+                      })}
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+          </>
+        )}
+      </main>
+
+      <footer className="footer">
+        <p>Reading Agent · an AI-curated reading list, built at a hackathon</p>
+      </footer>
+    </div>
+  )
 }
